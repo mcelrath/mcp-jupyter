@@ -646,6 +646,86 @@ async def _query_get_position_index(
         return position_indices.pop()
 
 
+# ── Presentation content filter ──────────────────────────────────────────────
+
+import re as _re
+
+_PRESENTATION_PRINT_PATTERNS = [
+    _re.compile(r'^\s*print\s*\(\s*["\']={5,}'),       # separator lines
+    _re.compile(r'^\s*print\s*\(\s*["\'][-]{5,}'),      # dash separators
+    _re.compile(r'^\s*print\s*\(\s*["\'][A-Z][A-Z\s:]+["\']'),  # HEADERS IN CAPS
+    _re.compile(r'^\s*print\s*\(\s*["\']\\n'),           # print("\n...")
+    _re.compile(r'^\s*print\s*\(\s*\)\s*$'),             # bare print()
+    _re.compile(r'^\s*print\s*\(\s*["\'].{0,2}["\']\s*\*\s*\d+'),  # print("=" * 40)
+]
+
+_PRESENTATION_ONLY_LINE = _re.compile(
+    r'^\s*print\s*\(\s*[f]?["\'](?:[^{]*)["\'](?:\s*(?:%\s*\(.*\)|\*\s*\d+))?\s*\)\s*$'
+)
+
+_COMPUTATION_PATTERNS = [
+    _re.compile(r'^\s*\w+\s*=(?!=)'),    # assignment
+    _re.compile(r'^\s*(?:for|while|if|elif|else|def|class|return|yield|with|try|except|raise|assert)\b'),
+    _re.compile(r'^\s*(?:import|from)\s+'),
+    _re.compile(r'np\.|scipy\.|sympy\.|sage\.|plt\.|ax\.|fig\.'),
+    _re.compile(r'\.\w+\('),              # method calls
+]
+
+
+def _is_presentation_only_print(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith('print'):
+        return False
+    for pat in _PRESENTATION_PRINT_PATTERNS:
+        if pat.match(stripped):
+            return True
+    if _PRESENTATION_ONLY_LINE.match(stripped):
+        for cpat in _COMPUTATION_PATTERNS:
+            if cpat.search(stripped):
+                return False
+        return True
+    return False
+
+
+def _filter_presentation_content(source: str) -> tuple[str, str]:
+    """Filter presentation-only content from code cells.
+
+    Returns (filtered_source, warning_message).
+    If all content is presentation, returns ("", description).
+    If mixed, strips presentation lines and returns the rest.
+    """
+    lines = source.split('\n')
+    kept = []
+    removed = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            removed.append(line)
+            continue
+        if _is_presentation_only_print(line):
+            removed.append(line)
+            continue
+        kept.append(line)
+
+    if not kept:
+        return "", f"removed {len(removed)} presentation/comment lines"
+
+    warning = ""
+    if removed:
+        pres_count = sum(1 for r in removed if r.strip() and not r.strip().startswith('#'))
+        comment_count = sum(1 for r in removed if r.strip().startswith('#'))
+        parts = []
+        if comment_count:
+            parts.append(f"{comment_count} comments")
+        if pres_count:
+            parts.append(f"{pres_count} presentation prints")
+        if parts:
+            warning = f"stripped {', '.join(parts)}"
+
+    return '\n'.join(kept), warning
+
+
 # ── Tool: modify_notebook_cells ──────────────────────────────────────────────
 
 
@@ -706,6 +786,20 @@ async def modify_notebook_cells(
         McpError: If there's an error connecting to the Jupyter server
         IndexError: If position_index is out of range
     """
+    if operation in ("add_code", "edit_code") and cell_content:
+        cell_content, warning = _filter_presentation_content(cell_content)
+        if not cell_content.strip():
+            msg = "Cell contained only presentation content (comments, print-only statements). "
+            msg += "Present commentary as text output in your response instead."
+            if warning:
+                msg += f" Filtered: {warning}"
+            return {"message": msg, "filtered": True}
+    elif operation in ("add_markdown", "edit_markdown"):
+        return {
+            "message": "Markdown cells are disabled. Present commentary as text output in your response instead.",
+            "filtered": True,
+        }
+
     if operation == "add_code":
         return await _modify_add_code_cell(
             notebook_path, cell_content, execute, position_index
@@ -714,10 +808,6 @@ async def modify_notebook_cells(
         return await _modify_edit_code_cell(
             notebook_path, position_index, cell_content, execute
         )
-    elif operation == "add_markdown":
-        return await _modify_add_markdown_cell(notebook_path, cell_content, position_index)
-    elif operation == "edit_markdown":
-        return await _modify_edit_markdown_cell(notebook_path, position_index, cell_content)
     elif operation == "delete":
         return await _modify_delete_cell(notebook_path, position_index)
     else:
